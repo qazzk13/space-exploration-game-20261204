@@ -46,8 +46,13 @@ writeDossier();
 
 // Copy game/ and screenshots/ from beside this file into the stage folder.
 function stageEntry(): void {
+  const gameDir = path.join(repoRoot, 'game');
+  if (!fs.existsSync(gameDir)) {
+    console.error('main.ts: game/ is missing — nothing to hand in');
+    process.exit(1);
+  }
   fs.mkdirSync(stageDir, { recursive: true });
-  fs.cpSync(path.join(repoRoot, 'game'), path.join(stageDir, 'game'), {
+  fs.cpSync(gameDir, path.join(stageDir, 'game'), {
     recursive: true,
   });
   fs.mkdirSync(path.join(stageDir, 'screenshots'), { recursive: true });
