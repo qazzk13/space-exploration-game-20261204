@@ -1,191 +1,197 @@
-// Far Reach — game state, the loop, flying and surveying.
-// Fly with WASD or the arrow keys, boost with Shift, hold E next to a
-// planet to survey it. Survey all nine worlds before the tank runs dry.
+// Far Reach — the game itself: state, physics, surveying, and the loop.
+//
+// One survey run: launch from the start screen, fly the ship with the
+// engine burning fuel only while thrust is applied, hold E beside each
+// world to chart it, and finish all nine before the tank runs dry. The
+// URL carries two knobs used by the screenshot runs and by anyone sharing
+// a sector: ?seed=<n> grows a particular sector, and ?shot=start|play|end
+// poses the game in a fixed scene for the camera.
 
-import {
-  VIEW_W, VIEW_H, WORLD_W, WORLD_H,
-  FUEL_START, FUEL_DRAIN, BOOST_DRAIN, FUEL_CAP,
-  SHIP_ACCEL, SHIP_TOP, BOOST_MULT, SURVEY_TIME, SURVEY_RANGE,
-} from './config.js';
-import { buildWorld } from './world.js';
-import { axis, down } from './input.js';
-import { draw, resetLayers } from './render.js';
+import { FUEL, SECTOR, SHIP, SURVEY } from './config.js';
+import { Input } from './input.js';
+import { drawFrame } from './render.js';
+import { generateSector, planetInRange } from './world.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
+const view = { w: 0, h: 0 };
 
-function newGame(seed) {
-  const world = buildWorld(seed);
-  resetLayers(world, seed);
-  const gas = world.planets.find((p) => p.type === 'gas') ?? world.planets[0];
+function fitCanvas() {
+  view.w = window.innerWidth;
+  view.h = window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(view.w * dpr);
+  canvas.height = Math.round(view.h * dpr);
+  canvas.style.width = `${view.w}px`;
+  canvas.style.height = `${view.h}px`;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', fitCanvas);
+fitCanvas();
+
+// ------------------------------------------------------------------ state
+
+function freshShip() {
   return {
-    mode: 'title',
-    seed,
-    world,
-    ship: {
-      x: gas.x - 250, y: gas.y + 130,
-      vx: 0, vy: 0,
-      angle: Math.atan2(gas.y - (gas.y + 130), gas.x - (gas.x - 250)),
-      thrusting: false, boosting: false,
-    },
-    fuel: FUEL_START,
-    samples: 0,
-    log: [],
-    surveyTarget: null,
-    surveyT: 0,
-    time: 0,
-    cam: { x: 0, y: 0 },
+    x: SECTOR.width / 2,
+    y: SECTOR.height / 2,
+    vx: 0,
+    vy: 0,
+    heading: -Math.PI / 2, // nose up
+    thrusting: false,
+    boosting: false,
   };
 }
 
-function updateCam(g) {
-  g.cam.x = Math.max(0, Math.min(WORLD_W - VIEW_W, g.ship.x - VIEW_W / 2));
-  g.cam.y = Math.max(0, Math.min(WORLD_H - VIEW_H, g.ship.y - VIEW_H / 2));
+function newRun(seed, phase) {
+  return {
+    phase, // 'start' | 'play' | 'won' | 'lost'
+    sector: generateSector(seed),
+    ship: freshShip(),
+    fuel: FUEL.capacity,
+    log: [], // { title, text }, newest last
+    near: null,
+    surveyProgress: 0,
+    charted: 0,
+    elapsed: 0,
+  };
 }
 
-function nearestSurveyable(g) {
-  let best = null;
-  let bestDist = Infinity;
-  for (const p of g.world.planets) {
-    if (p.surveyed) continue;
-    const d = Math.hypot(p.x - g.ship.x, p.y - g.ship.y);
-    if (d < SURVEY_RANGE && d < bestDist) {
-      best = p;
-      bestDist = d;
-    }
+// Pose a mid-run scene for the play screenshot: three worlds charted and
+// logged, the ship holding station inside the fourth world's survey ring.
+function posePlay(state) {
+  const planets = state.sector.planets;
+  for (let i = 0; i < 3; i += 1) {
+    planets[i].surveyed = true;
+    state.charted += 1;
+    state.log.push({ title: planets[i].name, text: planets[i].find });
   }
-  return best;
+  const target = planets[3];
+  state.ship.x = target.x - target.r - 30;
+  state.ship.y = target.y + 12;
+  state.ship.heading = 0.4;
+  state.fuel = 61;
+  state.elapsed = 187;
+  state.phase = 'play';
 }
 
-function completeSurvey(g, p) {
-  p.surveyed = true;
-  g.samples += p.find.samples;
-  if (p.find.fuel) g.fuel = Math.min(FUEL_CAP, g.fuel + p.find.fuel);
-  g.log.push({ name: p.name, text: p.find.text });
-  g.surveyT = 0;
-  if (g.world.planets.every((q) => q.surveyed)) g.mode = 'won';
+// Pose the end screenshot: the whole sector charted, the log full.
+function poseEnd(state) {
+  for (const planet of state.sector.planets) {
+    planet.surveyed = true;
+    state.log.push({ title: planet.name, text: planet.find });
+  }
+  state.charted = SECTOR.planetCount;
+  state.fuel = 23;
+  state.elapsed = 642;
+  state.phase = 'won';
 }
 
-function update(g, dt) {
-  g.time += dt;
-  if (g.mode !== 'play') {
-    updateCam(g);
-    return;
-  }
-  const a = axis();
-  const boosting = down('ShiftLeft', 'ShiftRight');
-  g.ship.boosting = boosting && (a.x !== 0 || a.y !== 0);
-  g.ship.thrusting = a.x !== 0 || a.y !== 0;
-  if (g.ship.thrusting) {
-    const len = Math.hypot(a.x, a.y);
-    const accel = SHIP_ACCEL * (g.ship.boosting ? BOOST_MULT : 1);
-    g.ship.vx += (a.x / len) * accel * dt;
-    g.ship.vy += (a.y / len) * accel * dt;
-    g.fuel -= (g.ship.boosting ? BOOST_DRAIN : FUEL_DRAIN) * dt;
-  }
-  const drag = Math.pow(0.4, dt);
-  g.ship.vx *= drag;
-  g.ship.vy *= drag;
-  const top = SHIP_TOP * (g.ship.boosting ? BOOST_MULT : 1);
-  const speed = Math.hypot(g.ship.vx, g.ship.vy);
-  if (speed > top) {
-    g.ship.vx = (g.ship.vx / speed) * top;
-    g.ship.vy = (g.ship.vy / speed) * top;
-  }
-  g.ship.x += g.ship.vx * dt;
-  g.ship.y += g.ship.vy * dt;
-  g.ship.x = Math.max(20, Math.min(WORLD_W - 20, g.ship.x));
-  g.ship.y = Math.max(20, Math.min(WORLD_H - 20, g.ship.y));
-  if (speed > 14) g.ship.angle = Math.atan2(g.ship.vy, g.ship.vx);
+// ------------------------------------------------------------------ setup
 
-  if (g.fuel <= 0) {
-    g.fuel = 0;
-    g.mode = 'lost';
-    updateCam(g);
-    return;
-  }
-
-  g.surveyTarget = nearestSurveyable(g);
-  if (g.surveyTarget && down('KeyE', 'Space')) {
-    g.surveyT += dt / SURVEY_TIME;
-    if (g.surveyT >= 1) completeSurvey(g, g.surveyTarget);
-  } else if (g.surveyT > 0) {
-    g.surveyT = Math.max(0, g.surveyT - (dt * 1.6) / SURVEY_TIME);
-  }
-  updateCam(g);
-}
-
-// ---- screenshot modes: ?shot=start|play|end&seed=1 renders one fixed frame
-
-const params = new URLSearchParams(location.search);
+const params = new URLSearchParams(window.location.search);
 const shot = params.get('shot');
-const shotSeed = params.has('seed') ? Number(params.get('seed')) : 1;
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const baseSeed = Number.isFinite(seedParam)
+  ? seedParam
+  : Math.floor(Math.random() * 1_000_000) + 1;
 
-function applyShot(g, mode) {
-  const planets = g.world.planets;
-  if (mode === 'start') {
-    g.mode = 'title';
-    g.time = 1.4;
-  } else if (mode === 'play') {
-    g.mode = 'play';
-    for (const p of planets.slice(0, 3)) {
-      p.surveyed = true;
-      g.samples += p.find.samples;
-      g.log.push({ name: p.name, text: p.find.text });
-    }
-    g.fuel = 63;
-    g.time = 214;
-    const target = planets[3];
-    g.ship.x = target.x - SURVEY_RANGE + 26;
-    g.ship.y = target.y + 34;
-    g.ship.angle = Math.atan2(target.y - g.ship.y, target.x - g.ship.x);
-    g.ship.thrusting = true;
-    g.surveyTarget = target;
-    g.surveyT = 0.55;
-  } else if (mode === 'end') {
-    g.mode = 'won';
-    for (const p of planets) {
-      p.surveyed = true;
-      g.samples += p.find.samples;
-      g.log.push({ name: p.name, text: p.find.text });
-    }
-    g.fuel = 21;
-    g.time = 537;
-    const last = planets[planets.length - 1];
-    g.ship.x = last.x - 150;
-    g.ship.y = last.y + 90;
-    g.ship.angle = -0.6;
-  }
-  updateCam(g);
-}
-
-// ---- boot
-
-let game = newGame(shot ? shotSeed : 1);
-
-addEventListener('keydown', (ev) => {
-  if (shot) return;
-  if (ev.code === 'Enter' && game.mode === 'title') {
-    game.mode = 'play';
-    game.time = 0;
-  }
-  if (ev.code === 'KeyR' && game.mode !== 'title') {
-    game = newGame((Date.now() % 90000) + 2);
-    game.mode = 'play';
-  }
+const input = new Input(window);
+let state = newRun(baseSeed, shot ? 'play' : 'start');
+if (shot === 'start') state.phase = 'start';
+if (shot === 'play') posePlay(state);
+if (shot === 'end') poseEnd(state);
+window.addEventListener('pointerdown', () => {
+  if (state.phase === 'start') state.phase = 'play';
 });
 
-if (shot) {
-  applyShot(game, shot);
-  draw(ctx, game);
-} else {
-  let last = performance.now();
-  const frame = (now) => {
-    const dt = Math.min(0.05, (now - last) / 1000);
-    last = now;
-    update(game, dt);
-    draw(ctx, game);
-    requestAnimationFrame(frame);
-  };
+// ------------------------------------------------------------------ update
+
+function completeSurvey(planet) {
+  planet.surveyed = true;
+  state.charted += 1;
+  state.surveyProgress = 0;
+  state.log.push({ title: planet.name, text: planet.find });
+  if (planet.cache > 0) {
+    state.fuel = Math.min(FUEL.capacity, state.fuel + planet.cache);
+    state.log.push({
+      title: planet.name,
+      text: `Fuel cache recovered: +${planet.cache} back in the tank.`,
+    });
+  }
+  if (state.charted >= SECTOR.planetCount) state.phase = 'won';
+}
+
+function update(dt) {
+  if (input.tapped('KeyR') && state.phase !== 'start') {
+    // A fresh sector, one seed along, so R never replays the same map.
+    state = newRun(state.sector.seed + 1, 'play');
+    return;
+  }
+  if (state.phase === 'start') {
+    if (input.anyTap()) state.phase = 'play';
+    return;
+  }
+  if (state.phase !== 'play') return;
+  state.elapsed += dt;
+
+  const ship = state.ship;
+  const axis = input.axis();
+  const burning = (axis.x !== 0 || axis.y !== 0) && state.fuel > 0;
+  ship.thrusting = burning;
+  ship.boosting = burning && input.boost;
+  if (burning) {
+    const power = SHIP.thrust * (ship.boosting ? SHIP.boostFactor : 1);
+    const len = Math.hypot(axis.x, axis.y);
+    ship.vx += (axis.x / len) * power * dt;
+    ship.vy += (axis.y / len) * power * dt;
+    state.fuel -= (ship.boosting ? FUEL.boostBurnPerSecond : FUEL.burnPerSecond) * dt;
+  }
+  // Drag and the speed cap, then integrate and keep the ship in sector.
+  const drag = Math.max(0, 1 - SHIP.dragPerSecond * dt);
+  ship.vx *= drag;
+  ship.vy *= drag;
+  const speed = Math.hypot(ship.vx, ship.vy);
+  const cap = ship.boosting ? SHIP.boostMaxSpeed : SHIP.maxSpeed;
+  if (speed > cap) {
+    ship.vx = (ship.vx / speed) * cap;
+    ship.vy = (ship.vy / speed) * cap;
+  }
+  ship.x += ship.vx * dt;
+  ship.y += ship.vy * dt;
+  if (ship.x < SHIP.radius) { ship.x = SHIP.radius; ship.vx = 0; }
+  if (ship.y < SHIP.radius) { ship.y = SHIP.radius; ship.vy = 0; }
+  if (ship.x > SECTOR.width - SHIP.radius) { ship.x = SECTOR.width - SHIP.radius; ship.vx = 0; }
+  if (ship.y > SECTOR.height - SHIP.radius) { ship.y = SECTOR.height - SHIP.radius; ship.vy = 0; }
+  if (speed > 4) ship.heading = Math.atan2(ship.vy, ship.vx);
+
+  // Surveying: hold E inside a world's ring. Progress drains if the key
+  // is released or the ship drifts out, so a survey is one committed burn
+  // of attention, not a drive-by.
+  state.near = planetInRange(state.sector, ship, SURVEY.rangePadding);
+  if (state.near && input.survey) {
+    state.surveyProgress += dt / SURVEY.secondsNeeded;
+    if (state.surveyProgress >= 1) completeSurvey(state.near);
+  } else if (state.surveyProgress > 0) {
+    state.surveyProgress = Math.max(0, state.surveyProgress - dt * SURVEY.progressDecay);
+  }
+
+  if (state.fuel <= 0) {
+    state.fuel = 0;
+    if (state.phase === 'play') state.phase = 'lost';
+  }
+}
+
+// ------------------------------------------------------------------ loop
+
+let last = performance.now();
+function frame(now) {
+  // Clamp the step so a backgrounded tab doesn't teleport the ship.
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  update(dt);
+  drawFrame(ctx, state, view);
+  input.endOfFrame();
   requestAnimationFrame(frame);
 }
+requestAnimationFrame(frame);
